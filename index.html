@@ -113,7 +113,7 @@
 </head>
 <body>
 
-  <div class="loading-overlay" id="loadingOverlay"><div class="spinner"></div></div>
+  <div class="loading-overlay" id="loadingOverlay"><div class="spinner"></div><div id="loadingText" style="margin-top:12px; font-size:13px; color:var(--text);"></div></div>
   <div class="toast" id="toast"></div>
 
   <div class="header">
@@ -343,6 +343,7 @@
       var n = document.getElementById('regName').value, nk = document.getElementById('regNick').value;
       if(!n || !nk) return showToast("กรอกข้อมูลให้ครบ", "error");
       apiCall({ type: 'register', userId: userProfile.userId, displayName: userProfile.displayName, fullName: n, nickname: nk }).then(res => {
+        if (!res || !res.success) return showToast((res && res.message) || "ลงทะเบียนไม่สำเร็จ กรุณาลองใหม่", "error");
         userProfile.role = res.role; userProfile.fullName = n; userProfile.nickname = nk;
         if(res.role === "Observer") {
           document.getElementById('roleBadge').style.display = "block";
@@ -369,8 +370,8 @@
     }
 
     function openSchedule() { 
-      if(!currentLoc && userProfile.role !== "Observer") return showToast("รอพิกัด GPS ก่อนเข้าดูข้อมูล", "error");
-      showSection('scheduleSec'); // ✅ สลับหน้าทันทีก่อนโหลด ไม่ค้าง
+      // ข้อมูลตารางห้องพักเป็นแบบอ่านอย่างเดียว ไม่บังคับ GPS ให้สอดคล้องกับฝั่งหลังบ้าน
+      showSection('scheduleSec');
       loadSchedule(0, 6); 
     }
 
@@ -436,22 +437,26 @@
       if(!currentLoc && userProfile.role !== "Observer") return showToast("รอพิกัด GPS ก่อนเข้าดูข้อมูล", "error");
       showSection('taskpoolSec'); 
       
-      // ดึงค่าน้ำย้อนหลังมาก่อนเพื่อให้พร้อมแสดงคู่กับช่องกรอก
-      apiCall({ type: 'get_prev_water' }).then(waterRes => {
-        if (waterRes.success) {
-          lastWaterReadings = waterRes.data;
-          stagedSubmittedVillas = waterRes.submittedToday || [];
-        }
-        
-        apiCall({ type: 'get_tasks', lat: currentLoc?.lat, lng: currentLoc?.lng, role: userProfile.role || "Guard" }).then(res => {
-          if(res.success) {
-            currentTasks = res.tasks;
-            renderTasks(); // ใช้วิธีเรนเดอร์ UI เพื่อไม่ให้ต้องโหลดหน้าใหม่ทุกครั้งที่ถ่ายรูป
+      // โหลดรายการภารกิจก่อน แล้วค่อยดึง get_prev_water เฉพาะเมื่อมีภารกิจจดมาตรน้ำ Active เท่านั้น (ลดความหน่วง 2 เท่า)
+      apiCall({ type: 'get_tasks', lat: currentLoc?.lat, lng: currentLoc?.lng, role: userProfile.role || "Guard" }).then(res => {
+        if(res.success) {
+          currentTasks = res.tasks;
+          var hasActiveWaterTask = currentTasks.some(t => t.status === 'Active' && t.taskName && t.taskName.indexOf("บันทึกมาตรน้ำวิลล่า") !== -1);
+          if (hasActiveWaterTask) {
+            apiCall({ type: 'get_prev_water' }).then(waterRes => {
+              if (waterRes.success) {
+                lastWaterReadings = waterRes.data;
+                stagedSubmittedVillas = waterRes.submittedToday || [];
+              }
+              renderTasks();
+            });
           } else {
-            showToast(res.message, "error");
-            showSection('mainMenu'); 
+            renderTasks();
           }
-        });
+        } else {
+          showToast(res.message, "error");
+          showSection('mainMenu'); 
+        }
       });
     }
 
@@ -465,28 +470,29 @@
                  t.status === 'Break' ? 'completed' : 
                  'missed';
         
-        // ⚡ ดักจับสถานะ Break เพื่อโชว์คำบรรยายพิเศษ
+        // ⚡ แยกคำอธิบายโหมดสแตนบายหน้าป้อม กับ พักควงกะ ให้ชัดเจน
+        var breakLabel = (t.taskName && t.taskName.indexOf("สแตนบาย") !== -1)
+                 ? '<span style="color:var(--accent3)">🕒 โหมดสแตนบายหน้าป้อม (งดเดินตรวจตราชั่วคราว)</span>'
+                 : '<span style="color:var(--accent)">☕ พัก ภารกิจจะมาทุกๆ 2 ชั่วโมงหลังจากนี้(ควงกะ)</span>';
         var st = t.status === 'Active' ? '<span style="color:var(--warn)">🟢 กำลังดำเนินการ</span>' : 
                  t.status === 'Completed' ? '<span style="color:var(--accent2)">✅ สำเร็จ</span>' : 
                  t.status === 'Test' ? '<span style="color:var(--warn)">⚠️ เตือน (ภาพผิดแต่เป็นช่วงทดลองระบบ)</span>' : 
-                 t.status === 'Break' ? '<span style="color:var(--accent)">☕ พัก ภารกิจจะมาทุกๆ 2 ชั่วโมงหลังจากนี้(ควงกะ)</span>' : 
+                 t.status === 'Break' ? breakLabel : 
                  t.status === 'Failed' ? '<span style="color:var(--danger)">❌ ภาพผิดภารกิจ</span>' : 
                  '<span style="color:var(--danger)">❌ หมดเวลา/ละทิ้ง</span>';
         
         var btn = '';
         if (t.status === 'Active') {
             if (t.taskName.indexOf("บันทึกมาตรน้ำวิลล่า") !== -1) {
-                // โหลดแบบร่างเก่า (ถ้ามี) เฉพาะถ้ารหัสงานเดียวกัน
-                var draft = {};
+                // โหลดเฉพาะสถานะเบาๆ จาก localStorage หากยังไม่ได้โหลด (ไม่เขียนทับ stagedWaterImages ในหน่วยความจำ)
                 try {
                   var draftStr = localStorage.getItem('water_readings_draft');
                   if (draftStr) {
                     var draftData = JSON.parse(draftStr);
-                    if (draftData && draftData.taskId === t.taskId) {
-                      draft = draftData.readings || {};
-                      stagedWaterImages = draftData.stagedWaterImages || {};
-                      waterMeterRetries = draftData.waterMeterRetries || {};
-                      aiReadingsState = draftData.aiReadingsState || {};
+                    if (draftData && draftData.taskId === t.taskId && Array.isArray(draftData.submittedVillas)) {
+                      draftData.submittedVillas.forEach(function(v) {
+                        if (!stagedSubmittedVillas.includes(v)) stagedSubmittedVillas.push(v);
+                      });
                     }
                   }
                 } catch(e) {}
@@ -569,7 +575,7 @@
             }
         }
 
-        var imgs = t.images && t.images.length ? `<div class="task-imgs">${t.images.map(url => `<img src="${url}" onclick="window.open('${url.replace('s200','s1600')}')">`).join('')}</div>` : '';
+        var imgs = t.images && t.images.length ? `<div class="task-imgs">${t.images.map(url => `<img src="${url}" onclick="window.open('${url.replace('sz=w300','sz=w1600').replace('s200','s1600')}')">`).join('')}</div>` : '';
         html += `<div class="task-card ${sc}"><div class="task-time">⏰ ${t.timeLabel}</div><div class="task-name">${t.taskName}</div><div class="task-status">${st}</div>${imgs}<div style="margin-top:10px">${btn}</div></div>`;
       });
       document.getElementById('taskList').innerHTML = html || `<div style="text-align:center;padding:20px;color:var(--text-muted)">ไม่มีภารกิจค้างในระบบ</div>`;
@@ -672,88 +678,6 @@
       showWaterGuide = !showWaterGuide;
       var card = document.getElementById('waterGuideCard');
       if (card) card.style.display = showWaterGuide ? 'block' : 'none';
-    }
-
-    function submitWaterMeter(rowIdx, taskId) {
-      var villas = ["V1", "V2", "V3", "V5", "V6", "V7", "V8"];
-      var readings = [];
-      
-      for (var i = 0; i < villas.length; i++) {
-        var v = villas[i];
-        var intVal = document.getElementById("water_int_" + v).value;
-        
-        if (intVal === "") {
-          return showToast("กรุณากรอกตัวเลขหลักสีดำ (4 หลัก) ของ " + v + " ให้ครบถ้วน", "error");
-        }
-        
-        var integerNum = parseInt(intVal, 10);
-        if (isNaN(integerNum) || integerNum < 0 || integerNum > 9999) {
-          return showToast("กรุณากรอกตัวเลขของ " + v + " ให้ถูกต้อง (เป็นจำนวนเต็มบวก 4 หลัก)", "error");
-        }
-        
-        if (!stagedWaterImages[v]) {
-          return showToast("กรุณาถ่ายรูปมาตรน้ำของวิลล่า " + v + " ประกอบด้วยครับ", "error");
-        }
-        
-        // ⚡ ดึงผลการอ่านตัวเลขทศนิยมจาก AI
-        var aiState = aiReadingsState[v];
-        var reading = 0.0;
-        
-        if (aiState && aiState.success) {
-          // 1. กรณี AI อ่านสำเร็จ ให้ใช้ค่าทศนิยมของ AI ร่วมกับเลขจำนวนเต็มที่ยามกรอก (ยอมรับการตรวจสอบเบื้องต้นยามบวก/ลบ 1)
-          var aiValueStr = String(aiState.value.toFixed(2));
-          var aiDecStr = aiValueStr.split(".")[1] || "00";
-          reading = parseFloat(integerNum + "." + aiDecStr);
-        } else {
-          // 2. กรณี AI อ่านไม่ได้ แม้จะถ่ายซ่อมแล้ว ให้ป้อนค่าหลักเป็นเลขจำนวนเต็ม.00 เพื่อระบุว่าอ่านทศนิยมไม่ได้ชั่วคราว
-          reading = parseFloat(integerNum + ".00");
-        }
-        
-        // ⚡ ตรวจสอบว่าค่าน้ำต้องไม่น้อยกว่าเมื่อวาน (ปิดส่วนแจ้งเตือนเพื่อเชื่อค่าจาก AI และให้แอดมินตรวจย้อนหลังจากรูปภาพแทนตามรีเควส)
-        // var prevVal = lastWaterReadings[v] || 0;
-        // if (prevVal > 0 && reading < prevVal) {
-        //   if (Math.abs(reading - prevVal) > 5) {
-        //     return showToast("❌ เลขมาตรน้ำของ " + v + " (" + reading.toFixed(2) + ") น้อยกว่าเมื่อวาน (" + prevVal.toFixed(2) + ") มากเกินไป กรุณาตรวจสอบตัวเลขอีกครั้ง", "error");
-        //   }
-        // }
-        
-        readings.push({ villa: v, reading: reading, image: stagedWaterImages[v] });
-      }
-      
-      if (taskId === "TEST_WATER_TASK") {
-        showLoading("กำลังจำลองการส่งบันทึกมาตรน้ำ...");
-        setTimeout(function() {
-          hideLoading();
-          showToast("✅ [โหมดทดสอบ] ส่งข้อมูลสำเร็จ! (ไม่บันทึกจริง)", "success");
-          localStorage.removeItem('water_readings_draft');
-          stagedWaterImages = {};
-          waterMeterRetries = {};
-          aiReadingsState = {};
-          showSection('mainMenu');
-        }, 1500);
-        return;
-      }
-
-      showLoading("กำลังส่งบันทึกมาตรน้ำและอัปโหลดรูปมาตรน้ำ...");
-      apiCall({
-        type: 'submit_water',
-        rowIdx: rowIdx,
-        taskId: taskId,
-        lat: currentLoc?.lat,
-        lng: currentLoc?.lng,
-        readings: readings,
-        fullName: userProfile.fullName,
-        role: userProfile.role || "Guard"
-      }).then(res => {
-        showToast(res.message, res.success ? "success" : "error");
-        if(res.success) {
-          localStorage.removeItem('water_readings_draft'); // ล้างแบบร่างหลังจากส่งสำเร็จ
-          stagedWaterImages = {}; // ล้างรูปที่พักไว้ทั้งหมด
-          waterMeterRetries = {};
-          aiReadingsState = {};
-          openTaskpool();
-        }
-      });
     }
 
     function submitSingleWaterMeter(villa, rowIdx, taskId) {
@@ -868,19 +792,18 @@
       r.onload = e => {
         var img = new Image();
         img.onload = function() {
-          var MAX_W  = 1600; // เอาคุณภาพเต็มๆ สำหรับส่งค่าน้ำทีละหลังตามรีเควส
+          var MAX_W  = 1280; // คมชัดพอสำหรับอ่านเข็มทศนิยมและประหยัดขนาดไฟล์อัปโหลดบนมือถือ
           var scale  = Math.min(1, MAX_W / img.width);
           var canvas = document.createElement('canvas');
           canvas.width  = Math.round(img.width  * scale);
           canvas.height = Math.round(img.height * scale);
           canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-          var b64 = canvas.toDataURL('image/jpeg', 0.85); // บีบอัดระดับ 85% คุณภาพเต็มตาตามรีเควส
+          var b64 = canvas.toDataURL('image/jpeg', 0.82);
 
           stagedWaterImages[villa] = b64;
-          saveWaterDraft(activeCameraTaskId); // Save photo state!
+          saveWaterDraft(activeCameraTaskId);
           document.getElementById('water_file_' + villa).value = ""; 
           
-          // บันทึกภาพลง Draft และวาดหน้าจอใหม่ทันทีโดยไม่ต้องเรียก AI ในหน้านี้แล้ว
           renderTasks();
           hideLoading();
         };
@@ -914,12 +837,10 @@
             tid = JSON.parse(existingStr).taskId;
           } catch(e) {}
         }
+        // เก็บเฉพาะข้อมูลน้ำหนักเบา (ไม่เก็บ Base64 รูปใหญ่ลง localStorage เพื่อป้องกันโควต้า 5MB เต็มจนภาพหาย)
         localStorage.setItem('water_readings_draft', JSON.stringify({
           taskId: tid,
-          readings: {},
-          stagedWaterImages: stagedWaterImages,
-          waterMeterRetries: waterMeterRetries,
-          aiReadingsState: aiReadingsState
+          submittedVillas: stagedSubmittedVillas
         }));
       } catch(e) {
         console.error("Failed to save draft to localStorage:", e);
@@ -1056,7 +977,11 @@
       } catch(err) { console.log("Menu status logic error", err); }
     }
     
-    function showLoading(t="รอสักครู่") { document.getElementById('loadingOverlay').classList.add('active'); }
+    function showLoading(t="รอสักครู่...") {
+      var el = document.getElementById('loadingText');
+      if (el) el.textContent = t || "";
+      document.getElementById('loadingOverlay').classList.add('active');
+    }
     function hideLoading() { document.getElementById('loadingOverlay').classList.remove('active'); }
     function showToast(msg, type="success") { var t = document.getElementById('toast'); t.innerText = msg; t.className = `toast ${type} show`; setTimeout(() => t.classList.remove('show'), 3000); }
 
